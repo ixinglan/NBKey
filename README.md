@@ -277,7 +277,7 @@ CGSManagedDisplaySetCurrentSpace(cid, displayUUID, spaceID)   // CGSSetWorkspace
 （顺带一提：Hardened Runtime 下 `dlopen` 私有框架需要 entitlement
 `com.apple.security.cs.disable-library-validation`，否则 library validation 会直接拦下。）
 
-#### 阶段 3（最终）：合成 Dock 手势事件 —— 让系统走自己的手势管线
+#### 阶段 3：合成 Dock 手势事件 —— 让系统走自己的手势管线
 
 正确的做法不是绕开系统，而是**从系统自己的入口进去**：合成一次「触控板三指横滑」的 Dock 手势事件。
 
