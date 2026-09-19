@@ -298,6 +298,51 @@ HID 类型：kIOHIDEventTypeDockSwipe = 23，水平方向 = 1
 **结果**：系统按原生路径完成切换 —— 带动画、台前调度正确重排，与用户手指三指滑动完全等价。
 CGS 直切退居「两道手势都失败之后」的最后兜底，正常路径完全不碰它。
 
+#### 阶段 4（macOS 27 适配）：Dock 改读 IOHIDEvent 载荷
+
+升级到 macOS 27 后，阶段 3 的做法**整套失效**：事件依然投递到位、系统也确实收到了，
+但 Dock 一点反应都没有，日志里只剩「等待 1828ms 仍未变化，降级到下一策略」，
+最后靠 CGS 兜底勉强能用（于是动画和台前调度都不对了）。
+
+原因不在本项目：**macOS 27 改了 Dock 读取手势事件的方式** —— 它不再只看 CGEvent 上的私有字段，
+而是改为读**挂在事件上的 `IOHIDEvent`（type = 23 DockSwipe）载荷**；只设字段、没挂载荷的事件会被
+**静默丢弃**（没有任何错误返回，这是最难查的一点）。开源社区的 Mac Mouse Fix macOS 27 修复补丁
+走的正是补挂载荷这条路。
+
+实现方式是 dlopen SkyLight 私有框架，用 `SLEventSetIOHIDEvent` 把载荷挂上去，
+**同样不需要关闭 SIP、不需要任何代码注入**：
+
+```swift
+// 载荷自身的关键字段（编号 = (type << 16) | index）
+type = 23(DockSwipe)，motion = 1(水平)，flavor = 3(DockPrimary)
+progress = 累计滑动距离（带方向符号）
+phase 不放字段，塞进 options 的高 8 位：options = phase << 24
+End 相位还要追加一个 type = 9 的 Velocity 子事件，Dock 靠它判定收尾惯性
+```
+
+**踩到的坑：方向是反的。** 挂上载荷后手势动了，但 progress 为正时空间往**左**走。
+矩阵实测把变量隔离得很干净（7 变体 × 2 方向 = 14 次投递，零例外）：
+
+| 变体 | 手势 R（progress>0） | 手势 L（progress<0） | 说明 |
+|---|---|---|---|
+| A 仅字段（对照） | ❌ 不动 | ❌ 不动 | 确认 macOS 27 真的不认字段了 |
+| B 挂载荷·不取反 | 位移 **-1** | 位移 **+1** | 生效，但方向反 |
+| **G 挂载荷·取反** | 位移 **+1** | 位移 **-1** | **方向正确 ← 采用** |
+| G2 同 G 复跑 | +1 | -1 | 与 G 逐格相同，排除运气 |
+| H 在 G 上再反「方向提示位 135」 | +1 | -1 | 与 G 相同 → **135 对方向毫无作用** |
+| J/K 在 G 上改时间戳（置 0 / 取当前钟） | +1 | -1 | 与 G 相同 → **时间戳也不影响** |
+
+结论：**方向由载荷 progress 的符号唯一决定，且 macOS 27 的符号约定与旧字段相反。**
+实现上只翻载荷的 progress，CGEvent 字段保持 macOS 26 验证过的原样 —— 两层各用各自系统认的约定。
+
+> 顺带纠正一条社区流传的说法：参考实现强调「必须保留源事件时间戳」，
+> 但 J/K 变体证明**在这套投递方式下时间戳无关紧要**。选「原样不动」只是因为它与 macOS 26 最接近。
+>
+> 本次 14 次成功的首个可见变化全部落在 **742~762 ms**，与 macOS 26 时代正常路径的 700~780 ms 吻合。
+
+代码按系统版本分岔：`macOS ≥ 27` 走「挂载荷 + 取反」，`macOS 26 及以前` 保持纯字段路径
+（那条路是实测验证过的，没有理由去动它）。
+
 ### 7.3 调参：为什么是这三个数
 
 合成手势不是"发出去就行"，参数直接决定切一格还是切三格。以下都是实测标定：
@@ -449,8 +494,14 @@ SIGN_IDENTITY="Developer ID Application: <你的名字> (<TEAMID>)" \
 ```bash
 L=~/Library/Application\ Support/NBKey
 
-# 空间切换端到端：合成 Ctrl+鼠标点击 → 由运行中的实例处理 → 读真实空间 ID 判位移
+# 空间切换端到端（推荐）：**按磁盘上用户真实配的规则**合成触发 → 由运行中的实例处理 → 读真实空间 ID 判位移
+printf 'e2euser' > "$L/selftest.request" && open -n /tmp/nbkeydevid/NBKey.app
+
+# 空间切换端到端（旧版）：写死合成 Ctrl+鼠标点击（规则不是 Ctrl 时测不到东西，仅作兼容保留）
 printf 'e2e'   > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
+
+# Dock 手势载荷矩阵（macOS 27 定位用：一次跑完所有载荷变体，用「空间 ID 真的变了没有」挑出可用那个）
+printf 'swipe' > "$L/selftest.request" && open -n /tmp/nbkeydevid/NBKey.app
 
 # 防回灌标记验证（带阳性对照：不带标记应切一格、带标记应完全不动）
 printf 'guard' > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
@@ -464,6 +515,60 @@ printf 'keys'  > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
 # 设置界面离屏快照（浅色/深色 + 空态 + 帮助展开 + 编辑面板）
 printf 'ui'    > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
 ```
+
+> **`e2euser` 为什么比 `e2e` 可信**：`e2e` 里写死合成「Ctrl+鼠标」。
+> 用户一旦把规则改成 Shift+鼠标（本机就是），写死的事件**没有任何规则会响应**，
+> 自检却照样跑完并输出一段像模像样的日志 —— 那是在测一个不存在的东西。
+> `e2euser` 改为直接读 `rules.json`，挑出一条「启用中 + 鼠标触发 + 切换桌面动作」的规则，
+> 合成**用户真正要按的那个组合**，并带**阴性对照**（去掉修饰键的裸点击 → 期望空间完全不动，
+> 以证明后面那次移动确实是规则驱动的）。
+
+### 在受限 shell 里构建（`-disable-sandbox`）
+
+如果构建环境本身处在 macOS 沙箱里（例如被 IDE / 宿主进程包着跑），Xcode 27 的工具链会失败：
+
+```
+error: external macro implementation type 'SwiftUIMacros.StateMacro' could not be found
+       for macro 'State()'; 'swift-plugin-server' produced malformed response
+sandbox-exec: sandbox_apply: Operation not permitted
+```
+
+真实原因是 **Swift 编译器要把宏插件服务放进自己的沙箱里运行，而沙箱不能嵌套** ——
+所有 `@State` 之类宏展开都会失败，报错看起来却像代码写错了。加一个开关即可绕过：
+
+```bash
+# 只影响「编译器怎么给宏插件开沙箱」，不改变产物
+xcodebuild ... OTHER_SWIFT_FLAGS="-disable-sandbox"
+```
+
+在普通终端或 Xcode 图形界面里构建**不需要**这个开关（那里没有外层沙箱）。
+最小复现可以脱离整个工程验证：
+
+```bash
+printf 'import SwiftUI\nstruct V: View { @State var x = 1; var body: some View { Text("\\(x)") } }\n' > /tmp/m.swift
+xcrun swiftc -typecheck -target arm64-apple-macos14.0 /tmp/m.swift            # 沙箱内：报宏错误
+xcrun swiftc -disable-sandbox -typecheck -target arm64-apple-macos14.0 /tmp/m.swift   # 通过
+```
+
+### 让自检跑在「有辅助功能授权」的进程里
+
+自检必须 `open -n` 经 LaunchServices 启动才能继承授权。麻烦的是：**重建一次二进制，
+授权就可能失效**（TCC 对开发签名的应用按二进制指纹校验），于是每改一行代码都要去系统设置里重新勾一次。
+
+绕开的办法是**重签一份副本、用 Developer ID 身份**——TCC 对 Developer ID 是按
+「bundle id + 团队」校验的，所以只要 `/Applications` 里那份已授权，新副本直接继承：
+
+```bash
+cp -R KeyLayer/build/Release/NBKey.app /tmp/nbkeydevid/
+codesign --force --options runtime --timestamp \
+  --entitlements KeyLayer/NBKey.entitlements \
+  --sign 5B2A7D0E419B7AD397294B243EB84F2F748A761B \
+  /tmp/nbkeydevid/NBKey.app                # ← 用完整 SHA-1，短哈希会报 "no identity found"
+open -n /tmp/nbkeydevid/NBKey.app          # AXIsProcessTrusted() == true，无需再授权
+```
+
+自检日志第一行都会打印 `AXIsProcessTrusted`：**它是 false 时下面所有结论都是环境假阴性**，
+不要据此判断功能坏了。
 
 结果写 `~/Library/Application Support/NBKey/selftest.log`，界面快照写到同目录的 `ui-snapshots/`。
 
@@ -488,6 +593,8 @@ printf 'ui'    > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
 
 ### 本机实测结果
 
+macOS 26（阶段 3 落地时）：
+
 | 验证项 | 结果 |
 | --- | --- |
 | 空间切换端到端 | ✅ 位移正好 1 格，首个变化 +711 ms，走「原生手势管线」 |
@@ -497,6 +604,18 @@ printf 'ui'    > "$L/selftest.request" && open -n KeyLayer/build/Debug/NBKey.app
 | ⌘Q | ✅ 进程真实退出（日志无失败行 + 无崩溃报告 + 仅剩用户自己的实例） |
 | 界面快照 | ✅ 6 组 14 张，补底后残留透明像素 0 |
 | 规则文件未被自检污染 | ✅ `rules.json` md5 前后一致 |
+
+macOS 27（阶段 4 适配后，26A428）：
+
+| 验证项 | 结果 |
+| --- | --- |
+| 载荷矩阵（7 变体 × 2 方向） | ✅ 14 次投递零例外；A 对照组两方向全 ❌（证明诊断成立） |
+| 载荷矩阵成功率 | ✅ 14/14 生效，首个变化 742~762 ms |
+| 测量装置阳性对照 | ✅ CGS 直切确实被检出（说明上面的 ❌ 是真不动，不是读不出） |
+| 真实规则端到端（⇧ + 鼠标左键 → ⌃←） | ✅ 空间 4→3，位移 -1，+684 ms，走「原生手势管线（带动画）」 |
+| 真实规则端到端（⇧ + 鼠标右键 → ⌃→） | ✅ 空间 3→4，位移 +1，+708 ms，走「原生手势管线（带动画）」 |
+| 阴性对照（去掉修饰键的裸点击） | ✅ 两条规则下空间都完全未动 |
+| `engine.log` 路径 | ✅ 修复后不再出现「手势管线未生效，已用 CGS 兜底」 |
 
 ---
 

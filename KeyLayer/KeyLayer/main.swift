@@ -37,10 +37,13 @@ if CommandLine.arguments.contains("--selftest-space")
 
     // 请求文件内容决定跑哪种自检：
     //   "e2e"    → 端到端验证（合成 Ctrl+鼠标点击，交给正在运行的 NBKey 实例处理）
+    //   "e2euser"→ 端到端验证，但**按磁盘上用户真实配的规则**去合成触发（推荐）
     //   "guard"  → 防回灌标记验证（带阳性对照：不带标记应切一格、带标记应完全不动）
     //   "burst"  → 快速连按压测（连按 3 下，期望正好切 3 格，验证防叠加仲裁）
     //   "ui"     → 设置界面离屏快照（浅色/深色 + 空态 + 编辑面板），跑完自行退出
     //   "keys"   → ⌘W / ⌘Q 端到端验证（合成真实按键，观察窗口是否关闭、进程是否退出）
+    //   "swipe"  → Dock 手势载荷矩阵（macOS 27 定位用：依次试各种载荷变体，
+    //              用「空间 ID 真的变了没有」挑出能驱动 Dock 的那个）
     //   "all"    → 完整矩阵，额外包含会弹系统授权框的用例
     //   其它/空  → 常规矩阵（手势 + 合成按键）
     //
@@ -53,6 +56,13 @@ if CommandLine.arguments.contains("--selftest-space")
         AppSelfTestMode.current = .uiSnapshot
     } else if mode.contains("keys") {
         AppSelfTestMode.current = .shortcuts
+    } else if mode.contains("swipe") {
+        SpaceSelfTest.runSwipeMatrix()
+        exit(0)
+    } else if mode.contains("e2euser") {
+        // 必须排在 "e2e" 之前：contains 匹配下 "e2euser" 也包含 "e2e"。
+        SpaceSelfTest.runE2EWithUserRule()
+        exit(0)
     } else if mode.contains("guard") {
         SpaceSelfTest.runInjectionGuardCheck()
         exit(0)
