@@ -18,6 +18,10 @@
 #   BUILD_NUMBER       CFBundleVersion，默认 1
 #   ARCHS              默认 "arm64 x86_64"（通用二进制）
 #   OUT_DIR            默认 <仓库>/dist
+#   SWIFT_DISABLE_SANDBOX=1
+#                      强制给 Swift 编译器加 -disable-sandbox（排查用）。
+#                      正常不需要设：脚本会自己识别"宏插件沙箱失败"并自动重试。
+#                      详见构建步骤里的注释。
 #   APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID
 #                      有这三项则对产物做公证（notarize）；缺任一项则跳过公证
 #   APPLE_API_KEY_PATH / APPLE_API_KEY_ID / APPLE_API_ISSUER_ID
@@ -151,9 +155,12 @@ rm -rf "$APP"
 # 注意 arm64 的二进制在链接阶段会被自动打上一个 ad-hoc 签名，所以必须用
 # `codesign --force` 覆盖掉它，否则 entitlements 不会被带上。
 BUILD_LOG="$OUT_DIR/xcodebuild-release.log"
-# 判据用**退出码**，不用 grep "BUILD SUCCEEDED"：日志格式会随 Xcode 版本变，
-# 而退出码是稳定契约。
-if ! xcodebuild \
+
+# 构建器抽成函数，因为下面可能要**换个参数重试一次**（见宏插件沙箱的处理）。
+# ${1+"$@"} 而不是 "$@"：bash 3.2 在 set -u 下展开零个位置参数会报 unbound variable，
+# 而这里是"有额外参数才展开"的语义。
+run_build() {
+    xcodebuild \
         -project "$PROJECT" \
         -target KeyLayer \
         -configuration Release \
@@ -162,9 +169,42 @@ if ! xcodebuild \
         ONLY_ACTIVE_ARCH=NO \
         MARKETING_VERSION="$VERSION" \
         CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-        CODE_SIGNING_ALLOWED=NO > "$BUILD_LOG" 2>&1; then
-    tail -40 "$BUILD_LOG" >&2
-    fail "xcodebuild 失败，完整日志见 $BUILD_LOG"
+        CODE_SIGNING_ALLOWED=NO \
+        ${1+"$@"} > "$BUILD_LOG" 2>&1
+}
+
+# SWIFT_DISABLE_SANDBOX=1 强制第一次就带上 -disable-sandbox（排查用，正常不用设）。
+FIRST_TRY_FLAGS=()
+if [ "${SWIFT_DISABLE_SANDBOX:-0}" = "1" ]; then
+    info "按 SWIFT_DISABLE_SANDBOX=1：第一次尝试即关闭宏插件沙箱"
+    FIRST_TRY_FLAGS=(OTHER_SWIFT_FLAGS=-disable-sandbox)
+fi
+
+# 判据用**退出码**，不用 grep "BUILD SUCCEEDED"：日志格式会随 Xcode 版本变，
+# 而退出码是稳定契约。
+if ! run_build ${FIRST_TRY_FLAGS[@]+"${FIRST_TRY_FLAGS[@]}"}; then
+    # 症状识别 + 自动重试：Xcode 27 在**本身已被沙箱包裹**的 shell 里构建时，
+    # Swift 宏插件（SwiftUIMacros 等）启动时会再给自己套一层子沙箱，
+    # 而内核不允许嵌套沙箱 → 插件进程直接死掉，编译器只看到
+    #   "swift-plugin-server produced malformed response"
+    # 这种**与真实原因毫无关系**的报错。人看到只会去怀疑宏、怀疑代码。
+    # 处理：识别出这个症状就自动加 -disable-sandbox 重试一次。
+    # 该参数只关掉"编译器给宏插件开的沙箱"，不改变编译产物、不影响签名与公证；
+    # 普通终端与 CI runner 不是嵌套沙箱环境，根本不会命中这条分支，构建路径逐字不变。
+    if grep -qE "produced malformed response|sandbox_apply: Operation not permitted" "$BUILD_LOG"; then
+        cp "$BUILD_LOG" "$OUT_DIR/xcodebuild-release.sandbox-attempt.log"
+        step "1/7 重试（关闭宏插件沙箱）"
+        info "检测到宏插件沙箱失败：当前 shell 已被沙箱包裹，编译器无法再嵌套一层。"
+        info "已自动加 -disable-sandbox 重试；首次尝试的原始日志另存为"
+        info "  $OUT_DIR/xcodebuild-release.sandbox-attempt.log"
+        if ! run_build OTHER_SWIFT_FLAGS=-disable-sandbox; then
+            tail -40 "$BUILD_LOG" >&2
+            fail "xcodebuild 失败（关闭宏插件沙箱后仍然失败），完整日志见 $BUILD_LOG"
+        fi
+    else
+        tail -40 "$BUILD_LOG" >&2
+        fail "xcodebuild 失败，完整日志见 $BUILD_LOG"
+    fi
 fi
 # 构建日志必须留档：CI 上出问题时，grep 过的摘要远远不够
 info "构建成功（完整日志：${BUILD_LOG}）"

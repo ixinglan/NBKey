@@ -542,6 +542,17 @@ xcodebuild ... OTHER_SWIFT_FLAGS="-disable-sandbox"
 ```
 
 在普通终端或 Xcode 图形界面里构建**不需要**这个开关（那里没有外层沙箱）。
+
+打包脚本已经把这件事做进去了：`scripts/build-release.sh` 先按标准参数构建，**识别出上面这个症状**
+（日志里出现 `produced malformed response` 或 `sandbox_apply: Operation not permitted`）就自动加上
+`-disable-sandbox` 重试一次，并把首次失败的原始日志另存为
+`dist/xcodebuild-release.sandbox-attempt.log`。所以在沙箱 shell 里跑发布流程**不用记着加参数**，
+而普通终端与 CI runner 不会命中这条分支，走的是与人工操作逐字相同的原始路径。
+需要强制关闭插件沙箱时设 `SWIFT_DISABLE_SANDBOX=1`。
+
+这样做的理由和脚本本身一样：**不能让"本地能不能构建"取决于某个人记不记得加一个参数** ——
+一旦依赖人的记忆，本地跑通的和 CI 跑的就又变成两套东西了。
+
 最小复现可以脱离整个工程验证：
 
 ```bash
