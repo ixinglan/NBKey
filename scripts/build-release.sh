@@ -56,11 +56,9 @@ ARCHS="${ARCHS:-arm64 x86_64}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 PROJECT="$REPO_ROOT/KeyLayer/KeyLayer.xcodeproj"
-BUILD_DIR="$REPO_ROOT/KeyLayer/build/Release"
-APP="$BUILD_DIR/NBKey.app"
+BUILD_ROOT="$REPO_ROOT/KeyLayer/build"
 ENTITLEMENTS="$REPO_ROOT/KeyLayer/KeyLayer/NBKey.entitlements"
 DMG_NAME="NBKey-$VERSION.dmg"
-DMG="$OUT_DIR/$DMG_NAME"
 
 # 是不是真的在签名（而不是 ad-hoc）。ad-hoc 没有证书，做不了公证。
 if [ "$SIGN_IDENTITY" = "-" ] || [ -z "$SIGN_IDENTITY" ]; then
@@ -127,8 +125,11 @@ notarize() {  # $1 = 待公证文件（.zip 或 .dmg）
     fi
 }
 
-mkdir -p "$OUT_DIR"
-rm -f "$DMG" "$DMG.sha256"
+mkdir -p "$OUT_DIR" "$BUILD_ROOT"
+# 独立的产物目录保证校验只会读到本次构建的 App，同时保留上次成功的版本。
+WORK_DIR=$(mktemp -d "$BUILD_ROOT/release.XXXXXXXX")
+APP="$WORK_DIR/Release/NBKey.app"
+DMG="$WORK_DIR/$DMG_NAME"
 
 echo "NBKey 发布流水线"
 # 把 shell 版本和区域也打出来：这两个值决定了脚本怎么解析，曾经就是它们造成"本地绿、CI 红"
@@ -144,10 +145,6 @@ info "公证       : $(can_notarize && echo '会执行' || echo '跳过（无凭
 # ---------------------------------------------------------------------------
 
 step "1/7 构建（Release, ${ARCHS}）"
-
-# 先删掉旧产物。不删的话，万一这次构建失败、而上次的 app 还躺在原地，
-# 后面的步骤会**拿旧包继续往下走**，最终发布一个"看起来成功"的过期版本。
-rm -rf "$APP"
 
 # CODE_SIGNING_ALLOWED=NO：让 xcodebuild **不要**签名。
 # 原因：工程里是 CODE_SIGN_STYLE=Automatic，会去找开发者账号；CI 上没有账号会直接失败。
@@ -165,6 +162,7 @@ run_build() {
         -target KeyLayer \
         -configuration Release \
         build \
+        CONFIGURATION_BUILD_DIR="$WORK_DIR/Release" \
         ARCHS="$ARCHS" \
         ONLY_ACTIVE_ARCH=NO \
         MARKETING_VERSION="$VERSION" \
@@ -291,14 +289,13 @@ if can_notarize; then
     step "4/7 公证 App"
     # 先公证 App 本体并 staple：这样用户把 app 从 DMG 拖出来后，**离线**也能通过 Gatekeeper。
     # 只公证 DMG 的话，DMG 上的票据在拖拽后并不跟随 app。
-    ZIP="$OUT_DIR/NBKey-$VERSION.zip"
-    rm -f "$ZIP"
+    ZIP="$WORK_DIR/NBKey-$VERSION.zip"
     ditto -c -k --keepParent "$APP" "$ZIP"
     notarize "$ZIP" || fail "App 公证失败"
     xcrun stapler staple "$APP" || fail "App staple 失败"
     xcrun stapler validate "$APP"
     info "App 已公证并 staple"
-    rm -f "$ZIP"
+    unlink "$ZIP"
 else
     step "4/7 跳过公证"
     info "未提供公证凭据，或当前是 ad-hoc 签名"
@@ -312,10 +309,9 @@ step "5/7 生成 DMG"
 
 # 用 hdiutil 而不是 create-dmg：它是系统自带的，CI 上不需要 brew install（省 1~2 分钟，
 # 也少一个供应链依赖）。代价是没有自定义背景图，换来的是确定性。
-STAGE="$OUT_DIR/dmg-stage"
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/NBKey.app"
+STAGE="$WORK_DIR/dmg-stage"
+mkdir "$STAGE"
+mv "$APP" "$STAGE/NBKey.app"
 ln -s /Applications "$STAGE/Applications"   # 拖拽安装的目标
 
 if [ "$IS_ADHOC" = "1" ]; then
@@ -340,8 +336,9 @@ NBKey 安装说明
 TXT
 fi
 
-hdiutil create -volname "NBKey" -srcfolder "$STAGE" -ov -format UDZO -quiet "$DMG"
-rm -rf "$STAGE"
+hdiutil create -volname "NBKey" -srcfolder "$STAGE" -format UDZO -quiet "$DMG"
+mv "$STAGE/NBKey.app" "$APP"
+unlink "$STAGE/Applications"
 info "已生成：$DMG_NAME ($(du -h "$DMG" | cut -f1))"
 
 # ---------------------------------------------------------------------------
@@ -378,7 +375,17 @@ else
 fi
 
 # SHA256：给下载者一个可自行校验完整性的凭据
-( cd "$OUT_DIR" && shasum -a 256 "$DMG_NAME" | tee "$DMG_NAME.sha256" | sed 's/^/    /' )
+( cd "$WORK_DIR" && shasum -a 256 "$DMG_NAME" | tee "$DMG_NAME.sha256" | sed 's/^/    /' )
+
+# 全部检查通过后才替换固定路径下的产物。重打同版本时，原包和校验文件一并保留。
+mkdir -p "$BUILD_ROOT/Release" "$WORK_DIR/previous"
+for old in "$BUILD_ROOT/Release/NBKey.app" "$OUT_DIR/$DMG_NAME" "$OUT_DIR/$DMG_NAME.sha256"; do
+    if [ -e "$old" ]; then mv "$old" "$WORK_DIR/previous/"; fi
+done
+mv "$APP" "$BUILD_ROOT/Release/"
+mv "$DMG" "$DMG.sha256" "$OUT_DIR/"
+APP="$BUILD_ROOT/Release/NBKey.app"
+DMG="$OUT_DIR/$DMG_NAME"
 
 # ---------------------------------------------------------------------------
 # 7. 汇总
@@ -391,6 +398,8 @@ step "7/7 完成"
 # （真实发生过：ad-hoc 全流程跑到 7/7，退出码却是 1，产物没问题但 CI 报红）。
 AUTHORITY=$(codesign -dvvv "$APP" 2>&1 | grep '^Authority' | head -1 | sed 's/^Authority=//' || true)
 info "DMG    : $DMG"
+info "App    : $APP"
+info "旧产物 : $WORK_DIR/previous"
 info "SHA256 : $DMG.sha256"
 info "签名   : ${AUTHORITY:-ad-hoc（无证书）}"
-info "公证   : $(can_notarize && echo '已公证（双击即可打开）' || echo '未公证（用户需先去除隔离标记，见 DMG 内安装说明）')"
+info "公证   : $(can_notarize && echo '已公证（双击即可打开）' || echo '未公证（请以 Gatekeeper 评估为准）')"

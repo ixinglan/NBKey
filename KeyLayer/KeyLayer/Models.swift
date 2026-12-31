@@ -106,15 +106,13 @@ struct HotkeyAction: Codable, Hashable {
         modifiersString(modifiers) + keyName(keyCode)
     }
 
-    /// 是否为「切换桌面」类动作 —— 即系统「在活动空间之间移动」的默认绑定 **⌃← / ⌃→**。
-    ///
-    /// 抽在这里而不是留在引擎或界面里各写一遍：引擎要靠它决定「走手势切换而不是模拟按键」，
-    /// 界面要靠它给用户提示，两处判断一旦不一致就会出现「界面说有提示、行为却不是」的错位。
-    var isSpaceSwitch: Bool {
-        let m = modifiers
-        guard m.control, !m.option, !m.command, !m.shift, !m.function else { return false }
-        return keyCode == 123 || keyCode == 124
+    /// 设置页、事件引擎和自检共用这一判定，只有单独的 Ctrl + 左右方向键才走桌面切换。
+    var spaceDirection: SpaceDirection? {
+        guard modifiers == Modifiers(control: true) else { return nil }
+        return SpaceDirection(rawValue: keyCode)
     }
+
+    var isSpaceSwitch: Bool { spaceDirection != nil }
 }
 
 struct HotkeyRule: Identifiable, Codable, Hashable {

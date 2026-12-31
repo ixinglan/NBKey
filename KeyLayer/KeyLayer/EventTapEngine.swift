@@ -29,19 +29,19 @@ final class EventTapEngine {
 
     private var capturing = false
     private var captureCompletion: ((Trigger) -> Void)?
-    private var suppressingFeedback = false   // 合成事件期间的临时标志（兜底）
+    // 只吞掉已经拦截的鼠标按下所对应的抬起，允许用户在中途松开 Ctrl。
+    private var interceptedButtons = Set<Int64>()
     private var lastUnmatchedLog: TimeInterval = 0
 
     /// 本引擎合成事件的标记值（写入 kCGEventSourceUserData 字段）。
     /// 回调据此识别并跳过自己发出的事件 —— 这是防回灌的**主防线**：
     /// `CGEvent.post` 是异步的，布尔标志可能在事件到达前就已被复位，
-    /// 因此仅靠 `suppressingFeedback` 挡不住（日志里的 `RECV sig=379/380` 即为证据）。
+    /// 所以按事件标记判断，不能只靠布尔标志。
     /// 若不修：一旦用户配置了键盘类规则，合成事件会再次命中该规则 → 递归触发 → 卡死。
     private static let syntheticMarker: Int64 = 0x4E42_4B59   // "NBKY"
 
-    /// 空间切换器：对「切换到上/下一个桌面」类动作，直接调用 WindowServer 私有 API 执行，
-    /// 而不是合成 Ctrl+← / Ctrl+→ 按键（后者无法稳定驱动系统的 symbolic hotkey）。
-    private let spaceSwitcher = SpaceSwitcher()
+    /// 默认快捷键直接交给系统。手势兼容和快速反向的边界检查才需要查询空间。
+    private lazy var spaceSwitcher = SpaceSwitcher()
 
     var isRunning: Bool { tap != nil }
 
@@ -112,7 +112,10 @@ final class EventTapEngine {
         for t in [CGEventType.keyDown,
                   CGEventType.leftMouseDown,
                   CGEventType.rightMouseDown,
-                  CGEventType.otherMouseDown] {
+                  CGEventType.otherMouseDown,
+                  CGEventType.leftMouseUp,
+                  CGEventType.rightMouseUp,
+                  CGEventType.otherMouseUp] {
             mask |= (CGEventMask(1) << CGEventMask(t.rawValue))
         }
 
@@ -132,10 +135,15 @@ final class EventTapEngine {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, CFRunLoopMode.commonModes)
         }
         CGEvent.tapEnable(tap: newTap, enable: true)
-        diagLog("ENGINE START 已启用规则: 键盘 \(keyboardRules.count) / 鼠标 \(mouseRules.count) / CGS \(spaceSwitcher.isAvailable ? "可用" : "不可用")")
+        diagLog("ENGINE START 已启用规则: 键盘 \(keyboardRules.count) / 鼠标 \(mouseRules.count) / 空间切换优先使用系统快捷键")
     }
 
     func stop() {
+        interceptedButtons.removeAll()
+        lastNative = nil
+        reversal = nil
+        pendingSwitches.removeAll()
+        spaceSwitchInFlight = false
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, CFRunLoopMode.commonModes)
@@ -161,9 +169,10 @@ final class EventTapEngine {
 
     // MARK: - C 回调（不捕获上下文，仅通过 userInfo 取回 self）
 
+    // 原事件由 CoreGraphics 持有和释放。仅返回全新事件时才需要转移一次所有权。
     private static let eventTapCallback: CGEventTapCallBack = { _, type, event, refcon in
         guard let refcon else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
         let engine = Unmanaged<EventTapEngine>.fromOpaque(refcon).takeUnretainedValue()
         return engine.handle(type: type, event: event)
@@ -174,17 +183,28 @@ final class EventTapEngine {
         // 注意：只处理 tapDisabledByTimeout 是不够的 —— tapDisabledByUserInput 同样会禁用 tap，
         // 若不恢复会导致引擎「静默失效」（表现为按了没反应）。
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            interceptedButtons.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return nil
         }
 
         // 本引擎自身合成的事件：带标记，直接放行、不参与匹配（防回灌主防线）。
         if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticMarker {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp {
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            return interceptedButtons.remove(button) == nil ? Unmanaged.passUnretained(event) : nil
         }
 
         guard let candidate = Self.sigForEvent(type, event) else {
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if candidate.isMouse {
+            // 上一轮若丢了 mouseUp，新的 mouseDown 重新决定是否拦截。
+            interceptedButtons.remove(event.getIntegerValueField(.mouseEventButtonNumber))
         }
 
         // 录制模式：只记录触发组合，不拦截、不触发。
@@ -195,18 +215,15 @@ final class EventTapEngine {
                 captureCompletion = nil
                 cb?(trigger)
             }
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
 
-        // 这里曾经有一个 suppressesFeedback 布尔标志，已删除。
-        // 原因：它包住的是 execute() 的**同步**段，而本回调不会重入（tap 回调由主 RunLoop 串行驱动，
-        // 合成事件也是异步投递、稍后才到达），所以它在被读取时恒为 false —— 是永远不会生效的死代码，
-        // 留着只会让人误以为多了一层防护。真正的防回灌就是上面那个 userData 标记。
-        // 标记确实有效，已由 selftest 的「防回灌标记验证」实测确认（阳性对照不带标记 → 切一格；
-        // 带标记 → 空间完全不动）。
         let action: HotkeyAction? = candidate.isMouse ? mouseRules[candidate.sig] : keyboardRules[candidate.sig]
         if let action {
-            execute(action)
+            if candidate.isMouse {
+                interceptedButtons.insert(event.getIntegerValueField(.mouseEventButtonNumber))
+            }
+            execute(action, at: event.location)
             diagLog("HIT sig=\(candidate.sig) flags=\(event.flags.rawValue) 拦截原事件并执行动作")
             return nil // 拦截原始事件
         }
@@ -217,7 +234,7 @@ final class EventTapEngine {
             lastUnmatchedLog = now
             diagLog("RECV sig=\(candidate.sig) flags=\(event.flags.rawValue) 无匹配规则")
         }
-        return Unmanaged.passRetained(event)
+        return Unmanaged.passUnretained(event)
     }
 
     // MARK: - 事件 → 签名/触发器
@@ -267,18 +284,13 @@ final class EventTapEngine {
 
     // MARK: - 触发系统动作
 
-    /// 把「切换空间」类动作映射为方向。
-    /// 判定条件本身放在 `HotkeyAction.isSpaceSwitch`，界面与引擎共用同一份定义。
-    private static func spaceSwitchDirection(for action: HotkeyAction) -> SpaceSwitcher.Direction? {
-        guard action.isSpaceSwitch else { return nil }
-        return action.keyCode == 123 ? .left : .right
-    }
-
-    private func execute(_ action: HotkeyAction) {
-        // 空间切换：不模拟按键，而是让系统走自己的 Dock 手势管线（带动画、台前调度正确）。
-        // 详见 switchSpace 的说明。
-        if let dir = Self.spaceSwitchDirection(for: action) {
-            switchSpace(dir)
+    private func execute(_ action: HotkeyAction, at point: CGPoint) {
+        if let direction = action.spaceDirection {
+            // 先结束 tap 回调，再按原始顺序处理。主队列不等待动画，不阻塞下一次点击。
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.switchSpace(direction, at: point)
+            }
             return
         }
 
@@ -305,9 +317,75 @@ final class EventTapEngine {
         }
     }
 
-    // MARK: - 空间切换（原生手势管线优先，CGS 兜底）
+    // MARK: - 空间切换（系统快捷键）
 
-    /// 轮询校验的采样间隔。实测「按下 → 首个可见变化」约 700~780ms，60ms 的采样精度足够。
+    private var lastNative: (direction: SpaceDirection, time: TimeInterval, point: CGPoint)?
+    private var reversal: EdgeReversal?
+
+    private func switchSpace(_ dir: SpaceDirection, at point: CGPoint) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if var pending = reversal {
+            reversal = nil
+            if now < pending.deadline, spaceSwitcher.displayUUID(at: point) == pending.origin.display {
+                pending.add(dir)
+                if pending.count > 0 { reversal = pending }
+                return
+            }
+        }
+
+        guard !spaceSwitchInFlight, dir.usesSystemShortcut else {
+            lastNative = nil
+            switchSpaceByGesture(dir)
+            return
+        }
+
+        // 首次点击和同方向连点无需读桌面列表。仅快速反向可能撞到动画开始时的旧边界。
+        if let last = lastNative, last.direction != dir, now - last.time < EdgeReversal.window,
+           let snapshot = spaceSwitcher.snapshotOnPointerDisplay(),
+           spaceSwitcher.displayUUID(at: last.point) == snapshot.display,
+           spaceSwitcher.displayUUID(at: point) == snapshot.display,
+           let pending = EdgeReversal(previous: last.direction, sentAt: last.time,
+                                      requested: dir, origin: snapshot) {
+            lastNative = nil
+            reversal = pending
+            checkReversal(pending.id, at: point)
+            return
+        }
+
+        postNative(dir, at: point)
+    }
+
+    private func postNative(_ dir: SpaceDirection, at point: CGPoint) {
+        guard dir.post(marker: Self.syntheticMarker) else {
+            lastNative = nil
+            switchSpaceByGesture(dir)
+            return
+        }
+        lastNative = (dir, ProcessInfo.processInfo.systemUptime, point)
+        diagLog("SPACE \(dir) 已投递系统快捷键")
+    }
+
+    /// 仅针对尚未发送的回程键。换屏、重排、超时、引擎停止都放弃这次等待。
+    private func checkReversal(_ id: UUID, at point: CGPoint) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self, let pending = self.reversal, pending.id == id else { return }
+            let snapshot = self.spaceSwitcher.snapshotOnPointerDisplay()
+            switch pending.decision(at: ProcessInfo.processInfo.systemUptime, snapshot: snapshot) {
+            case .cancel:
+                self.reversal = nil
+            case .wait:
+                self.checkReversal(id, at: point)
+            case .send(let count):
+                self.reversal = nil
+                guard pending.direction.usesSystemShortcut else { return }
+                for _ in 0..<count { self.postNative(pending.direction, at: point) }
+            }
+        }
+    }
+
+    // MARK: - 兼容路径（仅在系统快捷键不可用时使用 Dock 手势，最后再尝试 CGS）
+
+    /// 轮询校验的采样间隔。旧手势「投递 → 空间 ID 改变」约 700~780ms，60ms 的采样精度足够。
     private static let switchPollInterval: TimeInterval = 0.06
     /// 各步的最长等待。因为是**轮询**、一旦发现空间已变就立刻结束，正常路径的确认耗时
     /// 就等于真实切换耗时（约 0.8s），比原先「固定等 1.2s 再看一眼」又快又稳。
@@ -323,33 +401,11 @@ final class EventTapEngine {
     private var spaceSwitchInFlight = false
     /// 在途期间到来的切换请求队列（FIFO）。当前链结束后依次补做。
     /// 用队列而不是「只记最后一次」：连按三下就该切三格，丢掉请求等于吞掉用户输入。
-    private var pendingSwitches: [SpaceSwitcher.Direction] = []
+    private var pendingSwitches: [SpaceDirection] = []
 
-    /// 空间切换。三条路径按「保真度」从高到低依次尝试，每一步都用 WindowServer 报告的
-    /// 真实当前空间 ID 复核 —— 不拿「我发了什么事件」当证据。
-    ///
-    /// 1. Dock 手势管线（带动画）：合成一次触控板三指横滑的 Dock 手势事件。
-    ///    系统会走与用户手动滑动**完全相同**的路径 —— 带动画，且台前调度能正确重排。
-    ///    这正是 CGS 直切做不到的地方。
-    /// 2. Dock 手势管线（瞬时）：同样经过 Dock，只是用高速度让系统跳过动画。
-    /// 3. CGS 私有 API 直切：必定生效，但不经过 Dock，台前调度可能不同步。
-    ///
-    /// 为什么不再合成 Ctrl+←/→（已实测排除）：
-    /// macOS 26 的 WindowServer 会直接忽略合成事件去触发「移动空间」这一 symbolic hotkey。
-    /// 自检矩阵在 AXIsProcessTrusted=true 的环境下测过 6 种变体（hidSystemState /
-    /// combinedSessionState / privateState，带或不带 Ctrl 标志、带或不带 userData 标记），
-    /// 全部未切换；而同时运行的实例确实收到了这些事件（engine.log 记录到 RECV sig=380，
-    /// 即 keyCode 124 + Ctrl 位），说明事件已投递、只是系统不接受。
-    /// 这是系统行为，不是本项目的实现 bug。
-    ///
-    /// 并发保护：整条链耗时约 0.8s，期间到来的新请求不会叠加，而是排队等这条链收尾。
-    private func switchSpace(_ dir: SpaceSwitcher.Direction) {
+    /// 仅串行化 Dock 手势。Began / Changed / Ended 交错会造成跳格。
+    private func switchSpaceByGesture(_ dir: SpaceDirection) {
         let side = (dir == .left) ? "left" : "right"
-
-        // 防叠加（重要）：一条切换链要跑约 0.8s（手势分次投递 + 轮询校验）。
-        // 若在途期间再发起一条，两个手势序列会在 Dock 侧交错叠加（Begin/Changed/End 互相插入），
-        // 而且两个校验回调各自「自认为成功」—— 表现出来就是**一次按键跳好几格**。
-        // 注意这里不是丢弃请求而是排队：连按 N 下仍然切 N 格，但保证每格都只切一格。
         guard !spaceSwitchInFlight else {
             if pendingSwitches.count < Self.pendingSwitchesLimit {
                 pendingSwitches.append(dir)
@@ -360,32 +416,39 @@ final class EventTapEngine {
             }
             return
         }
+        spaceSwitchInFlight = true
         beginSwitchChain(dir)
     }
 
-    /// 起一条切换链。`canMove` 在这里重新判断 —— 排队请求真正执行时，空间位置可能已经不是当初那个了。
-    private func beginSwitchChain(_ dir: SpaceSwitcher.Direction) {
+    /// 排队动作执行时重新读取位置。读不到起点时仅尝试一次手势，防止盲目补发导致跳格。
+    private func beginSwitchChain(_ dir: SpaceDirection) {
         let side = (dir == .left) ? "left" : "right"
-
-        // 边界判断前置：到最左/最右不循环，与系统行为保持一致。
-        guard spaceSwitcher.canMove(dir) else {
+        guard let before = spaceSwitcher.snapshotOnPointerDisplay() else {
+            SpaceSwipe.post(dir, style: .animated)
+            diagLog("SPACE \(side) 起点不可读，仅投递一次手势")
+            endSwitchChain()
+            return
+        }
+        guard before.neighbor(dir) != nil else {
             diagLog("SPACE \(side) 已到边界，忽略（不循环）")
             endSwitchChain()
             return
         }
-        spaceSwitchInFlight = true
-        let before = spaceSwitcher.currentSpaceOnPointerDisplay()
         attemptSwitch(dir, side: side, before: before, step: 1)
     }
 
     /// 一条切换链收尾（成功 / 到边界 / 兜底完毕都走这里）：清在途标志，并补做排队的请求。
     private func endSwitchChain() {
-        spaceSwitchInFlight = false
-        guard !pendingSwitches.isEmpty else { return }
+        // 等待 Dock 复位期间仍然独占。提前清标志会让新输入抢在已出队的请求前面。
+        guard !pendingSwitches.isEmpty else {
+            spaceSwitchInFlight = false
+            return
+        }
         let next = pendingSwitches.removeFirst()
         diagLog("执行排队的切换请求（剩余 \(pendingSwitches.count)）")
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.switchSettleGap) { [weak self] in
-            self?.beginSwitchChain(next)
+            guard let self, self.spaceSwitchInFlight else { return }
+            self.beginSwitchChain(next)
         }
     }
 
@@ -395,13 +458,12 @@ final class EventTapEngine {
     /// 实测（selftest.log 的连续行走测试）发现，CGS 直切会让 Dock 的手势状态与真实空间脱节，
     /// **污染紧接着的下一次手势** —— 表现为下一次手势一次跳 2 格。行走测试里 8 步有 7 步精确
     /// ±1，唯一跳 2 格的那步正好紧跟在一次 CGS 复位之后。所以正常路径绝不能碰 CGS。
-    private func attemptSwitch(_ dir: SpaceSwitcher.Direction, side: String,
-                               before: UInt64?, step: Int) {
+    private func attemptSwitch(_ dir: SpaceDirection, side: String,
+                               before: SpaceSnapshot, step: Int) {
         if step >= 3 {
-            switch spaceSwitcher.move(dir) {
+            switch spaceSwitcher.move(dir, from: before) {
             case .switched:
-                diagLog("SPACE \(side) 手势管线未生效，已用 CGS 兜底 "
-                        + "[\(spaceSwitcher.lastDisplayDesc) spaces=\(spaceSwitcher.lastSpacesDesc)]")
+                diagLog("SPACE \(side) 手势管线未生效，已用 CGS 兜底")
             case .atBoundary:
                 diagLog("SPACE \(side) 已到边界，忽略（不循环）")
             case .unavailable:
@@ -426,16 +488,17 @@ final class EventTapEngine {
     /// 1.2s 相对实测的 700~780ms 切换延迟只留约 400ms 余量，任何一次动画偏慢都会被判成
     /// 「未生效」而补发第二次手势 —— 那正是随机出现「一次按键跳两格」的来源。
     /// 改成轮询后，一旦切成功就立刻收工（不白等），判据也宽容得多。
-    private func pollSwitchResult(dir: SpaceSwitcher.Direction, side: String, before: UInt64?,
+    private func pollSwitchResult(dir: SpaceDirection, side: String, before: SpaceSnapshot,
                                   step: Int, started: Date, deadline: Date) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.switchPollInterval) { [weak self] in
-            guard let self else { return }
-            let now = self.spaceSwitcher.currentSpaceOnPointerDisplay()
-
-            // 只有「起点读到过明确的值」且「现在确实与起点不同」才算成功。
-            // ⚠️ `before == nil` 时**绝不能判成功** —— 那等于什么都没验证却报「切换成功」，
-            // 典型的自己跟自己对账。读不到起点就继续降级，最终由 CGS 兜底真正把空间切过去。
-            if let before, let now, now != before {
+            guard let self, self.spaceSwitchInFlight else { return }
+            guard let now = self.spaceSwitcher.snapshotOnPointerDisplay(),
+                  before.sameLayout(as: now) else {
+                self.diagLog("SPACE \(side) 显示器或空间列表变化，停止重试")
+                self.endSwitchChain()
+                return
+            }
+            if now.current != before.current {
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
                 let how = (step == 1) ? "带动画" : "瞬时"
                 self.diagLog("SPACE \(side) 原生手势管线切换成功（\(how)）耗时 \(ms)ms")
@@ -450,13 +513,7 @@ final class EventTapEngine {
             }
 
             let waited = Int(Date().timeIntervalSince(started) * 1000)
-            if before == nil, now == nil {
-                diagLog("SPACE \(side) 起点与当前空间均不可读，无法校验 —— 降级到下一策略（不臆断成功）")
-            } else if before == nil {
-                diagLog("SPACE \(side) 起点空间不可读，无法校验 —— 降级到下一策略（不臆断成功）")
-            } else {
-                diagLog("SPACE \(side) 等待 \(waited)ms 仍未变化，降级到下一策略")
-            }
+            self.diagLog("SPACE \(side) 等待 \(waited)ms 仍未变化，降级到下一策略")
             self.attemptSwitch(dir, side: side, before: before, step: step + 1)
         }
     }
@@ -474,15 +531,10 @@ final class EventTapEngine {
 
 /// 通过 SkyLight 框架的私有 CGS 接口直接切换「活动空间」。
 ///
-/// 为什么不用合成按键：用 CGEvent 合成 Ctrl+← / Ctrl+→ 去触发系统
-/// 「在活动空间之间移动」这一 symbolic hotkey，在 macOS 上并不可靠——
-/// 系统对合成事件的接受度不稳定，会出现「拦截命中、按键已发出、但桌面不切」的现象。
-/// 直接调用 `CGSManagedDisplaySetCurrentSpace` 与系统行为一致且稳定。
-///
+/// 用于手势校验、兜底、快速反向的边界检查及自检。普通按键投递不依赖这些符号。
 /// 仅用于本地工具（App Store 不允许私有 API）。符号在 macOS 26 上已验证可用：
 /// CGSMainConnectionID / CGSCopyManagedDisplaySpaces / CGSManagedDisplaySetCurrentSpace。
 final class SpaceSwitcher {
-    enum Direction { case left, right }
 
     private typealias CGSConnectionID = UInt32
     private typealias CGSSpaceID = UInt64
@@ -518,25 +570,10 @@ final class SpaceSwitcher {
 
     var isAvailable: Bool { handle != nil && mainConn != nil && copySpaces != nil && setSpace != nil }
 
-    /// 读取当前活动空间 ID（UInt64）。
-    ///
-    /// ⚠️ 已被 `currentSpaceOnPointerDisplay()` 取代，**当前无调用点**（自检与探针各自有独立实现）。
-    /// 它只读 `displays.first`，多显示器时会拿到另一块屏的状态 —— 正是这个坑催生了
-    /// `currentSpaceOnPointerDisplay()`。保留仅为兼容早期探针，新代码请勿使用。
-    func currentSpaceID() -> UInt64? {
-        guard let cid = mainConn?(),
-              let arr = copySpaces?(cid)?.takeRetainedValue() else { return nil }
-        let displays = (arr as NSArray) as? [[String: Any]] ?? []
-        guard let d = displays.first,
-              let cd = d["Current Space"] as? [String: Any],
-              let cur = (cd["id64"] as? NSNumber)?.uint64Value else { return nil }
-        return cur
-    }
-
     /// 直接切换到指定空间 ID（自检复位等场景使用）。
     @discardableResult
     func goto(_ spaceID: UInt64) -> Bool {
-        guard let cid = mainConn?(),
+        guard let setSpace, let cid = mainConn?(),
               let arr = copySpaces?(cid)?.takeRetainedValue() else { return false }
         let displays = (arr as NSArray) as? [[String: Any]] ?? []
         for d in displays {
@@ -544,50 +581,35 @@ final class SpaceSwitcher {
                   let sd = d["Spaces"] as? [[String: Any]] else { continue }
             let ids = sd.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
             if ids.contains(spaceID) {
-                setSpace?(cid, display as CFString, spaceID)
+                setSpace(cid, display as CFString, spaceID)
                 return true
             }
         }
         return false
     }
 
-    /// 鼠标当前所在显示器上的当前空间 ID。
-    /// 注意与 `currentSpaceID()`（只读第一个显示器）的区别：多显示器时切换动作只作用于
-    /// 鼠标所在那块屏，校验也必须读同一块屏，否则会拿 A 屏的状态去判断 B 屏的操作。
-    func currentSpaceOnPointerDisplay() -> UInt64? {
-        guard let cid = mainConn?(),
-              let arr = copySpaces?(cid)?.takeRetainedValue() else { return nil }
-        let displays = (arr as NSArray) as? [[String: Any]] ?? []
-        let pointerUUID = displayUUIDUnderPointer()
-        let target = displays.first { ($0["Display Identifier"] as? String) == pointerUUID } ?? displays.first
-        guard let d = target, let cd = d["Current Space"] as? [String: Any] else { return nil }
-        return (cd["id64"] as? NSNumber)?.uint64Value
+    /// 同一次 WindowServer 查询获取起点与顺序。多屏时禁止拿其它屏幕的状态代替。
+    func snapshotOnPointerDisplay() -> SpaceSnapshot? {
+        guard let cid = mainConn?(), let arr = copySpaces?(cid)?.takeRetainedValue(),
+              let displays = (arr as NSArray) as? [[String: Any]],
+              let point = CGEvent(source: nil)?.location else { return nil }
+        let pointer = displayUUID(at: point)
+        let match = displays.first { ($0["Display Identifier"] as? String) == pointer }
+        guard let d = match ?? (displays.count == 1 ? displays.first : nil),
+              let display = d["Display Identifier"] as? String,
+              let current = d["Current Space"] as? [String: Any],
+              let id = (current["id64"] as? NSNumber)?.uint64Value,
+              let spaces = d["Spaces"] as? [[String: Any]] else { return nil }
+        let ids = spaces.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
+        guard ids.count == spaces.count, ids.contains(id) else { return nil }
+        return SpaceSnapshot(display: display, ids: ids, current: id)
     }
 
-    /// 是否还能朝该方向移动（到最左/最右即为 false）。
-    /// 用于把边界判断前置：手势类方案会「移动一格」，在边界处必须先拦掉，
-    /// 否则系统行为不可预期（与系统「不循环」的语义不一致）。
-    func canMove(_ direction: Direction) -> Bool {
-        let ids = spaceIDsOnPointerDisplay()
-        guard let cur = currentSpaceOnPointerDisplay(), let idx = ids.firstIndex(of: cur) else { return true }
-        let target = direction == .left ? idx - 1 : idx + 1
-        return target >= 0 && target < ids.count
-    }
-
-    /// 鼠标当前所在显示器的空间 ID 列表（按顺序）。取不到时退化为第一个显示器。
-    /// 自检时用它把起点定位到最左/最右，避免一上来就撞边界而误判成「合成按键无效」。
-    func spaceIDsOnPointerDisplay() -> [UInt64] {
-        guard let cid = mainConn?(),
-              let arr = copySpaces?(cid)?.takeRetainedValue() else { return [] }
-        let displays = (arr as NSArray) as? [[String: Any]] ?? []
-        let pointerUUID = displayUUIDUnderPointer()
-        let target = displays.first { ($0["Display Identifier"] as? String) == pointerUUID } ?? displays.first
-        guard let d = target, let sd = d["Spaces"] as? [[String: Any]] else { return [] }
-        return sd.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-    }
+    func currentSpaceOnPointerDisplay() -> UInt64? { snapshotOnPointerDisplay()?.current }
+    func spaceIDsOnPointerDisplay() -> [UInt64] { snapshotOnPointerDisplay()?.ids ?? [] }
 
     /// 鼠标所在显示器最左 / 最右的空间 ID。
-    func edgeSpaceID(_ edge: Direction) -> UInt64? {
+    func edgeSpaceID(_ edge: SpaceDirection) -> UInt64? {
         let ids = spaceIDsOnPointerDisplay()
         return edge == .left ? ids.first : ids.last
     }
@@ -595,60 +617,18 @@ final class SpaceSwitcher {
     /// 切换结果：成功 / 已到边界（不循环）/ 私有 API 不可用（需回退）。
     enum Result { case switched, atBoundary, unavailable }
 
-    /// 记录最近一次切换所用的显示器信息与空间顺序（供诊断日志使用）。
-    private(set) var lastDisplayDesc: String = "-"
-    private(set) var lastSpacesDesc: String = "-"
-
-    /// 在「鼠标当前所在显示器」上按方向移动到相邻空间。
-    ///
-    /// 多显示器场景：每个显示器有各自独立的空间列表，应只切换**鼠标所在那块屏**的空间；
-    /// 取不到鼠标位置时退化为遍历全部显示器。边界行为与系统一致：到最左/最右不循环。
+    /// 兜底前复核起点，避免已切换时再下发一次相对位移。
     @discardableResult
-    func move(_ direction: Direction) -> Result {
-        guard let cid = mainConn?(),
-              let arr = copySpaces?(cid)?.takeRetainedValue() else { return .unavailable }
-        let displays = (arr as NSArray) as? [[String: Any]] ?? []
-        guard !displays.isEmpty else { return .unavailable }
-
-        // 鼠标所在显示器优先，其余作为兜底。
-        let pointerUUID = displayUUIDUnderPointer()
-        let ordered: [[String: Any]]
-        if let pointerUUID {
-            ordered = displays.filter { ($0["Display Identifier"] as? String) == pointerUUID }
-                    + displays.filter { ($0["Display Identifier"] as? String) != pointerUUID }
-        } else {
-            ordered = displays
-        }
-        lastDisplayDesc = "\(displays.count)屏 uuid=\(pointerUUID?.prefix(8) ?? "-")"
-
-        // 区分「确实走到边界」与「压根读不到可用的显示器」：
-        // 两者都不能切，但语义不同，日志里混在一起会掩盖真正的读取故障。
-        var sawUsableDisplay = false
-
-        for d in ordered {
-            guard let display = d["Display Identifier"] as? String,
-                  let curDict = d["Current Space"] as? [String: Any],
-                  let current = (curDict["id64"] as? NSNumber)?.uint64Value,
-                  let spaceDicts = d["Spaces"] as? [[String: Any]] else { continue }
-            sawUsableDisplay = true
-
-            let ids = spaceDicts.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-            guard let idx = ids.firstIndex(of: current) else { continue }
-
-            let target = direction == .left ? idx - 1 : idx + 1
-            guard target >= 0, target < ids.count else { return .atBoundary }
-
-            lastSpacesDesc = "\(ids) current=\(current) → \(ids[target])"
-            setSpace?(cid, display as CFString, ids[target])
-            return .switched
-        }
-        return sawUsableDisplay ? .atBoundary : .unavailable
+    func move(_ direction: SpaceDirection, from expected: SpaceSnapshot? = nil) -> Result {
+        guard let setSpace, let cid = mainConn?(), let snapshot = snapshotOnPointerDisplay(),
+              expected == nil || expected == snapshot else { return .unavailable }
+        guard let target = snapshot.neighbor(direction) else { return .atBoundary }
+        setSpace(cid, snapshot.display as CFString, target)
+        return .switched
     }
 
-    /// 鼠标当前所在显示器的 UUID 字符串，格式与 CGSCopyManagedDisplaySpaces 的
-    /// "Display Identifier" 一致（大写）。取不到时返回 nil，调用方退化为遍历全部显示器。
-    private func displayUUIDUnderPointer() -> String? {
-        guard let loc = CGEvent(source: nil)?.location else { return nil }
+    /// 按触发时的位置匹配 CGS 的 Display Identifier。
+    func displayUUID(at loc: CGPoint) -> String? {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
@@ -845,12 +825,8 @@ enum DockSwipePayload {
 
 /// 通过合成「触控板三指横滑」的 Dock 手势事件来切换空间。
 ///
-/// 为什么是这条路（而不是合成快捷键、也不是 CGS 直切）：
-/// - 合成 Ctrl+←/→ 已实测被 macOS 26 的 WindowServer 忽略（见 `switchSpace` 注释）；
-/// - CGS 的 `CGSManagedDisplaySetCurrentSpace` 只更新 WindowServer 的记账、不经过 Dock，
-///   于是开启台前调度时观感会变成「桌面没切、应用却换了」；
-/// - Dock 手势事件是 WindowServer 自己手势管线的入口。走它，等于让系统像用户手动
-///   三指滑动那样完成切换：带动画，台前调度也会跟着正确重排。
+/// 当用户停用或重绑了系统桌面快捷键时，用手势保留动画和台前调度的行为。
+/// CGS 直切不经过 Dock，因此只在手势失败时使用。
 ///
 /// 私有字段编号来源：开源实现 andrewyur/iss 与 WebKit 私有头文件（多年保持稳定）。
 /// 这些编号只是传给公开函数 `CGEventSet*ValueField` 的整数，无需关闭 SIP，
@@ -1068,9 +1044,7 @@ enum SpaceSwipe {
 
     /// 成对投递「Dock 事件 + 伴随手势事件」，让事件流与真实手势保持一致。
     ///
-    /// 注意：CGEvent 的 userData 标记在 CGEventPost 之后**不保留**，
-    /// 所以这里无法用标记防回灌；好在本引擎的 tap 只订阅键鼠按下事件，
-    /// 不会收到这两类手势事件，不存在回灌风险。
+    /// 键鼠 tap 未订阅这两类手势事件，无需额外的防回灌标记。
     private static func postPair(_ dock: CGEvent, companion shouldPostCompanion: Bool) {
         dock.post(tap: .cgSessionEventTap)
         guard shouldPostCompanion, let companion = CGEvent(source: nil) else { return }
@@ -1123,7 +1097,7 @@ enum SpaceSwipe {
     ///
     /// 参数经实测标定（见 selftest.log 的行走测试）：progress ≈ 0.30、velocity = 0
     /// 才是稳定的「正好一格」。速度非 0 会让 Dock 判定为甩动并跨多格。
-    static func post(_ dir: SpaceSwitcher.Direction, style: Style, variant: Variant = .preferred) {
+    static func post(_ dir: SpaceDirection, style: Style, variant: Variant = .preferred) {
         let right = (dir == .right)
         let sign: Double = right ? 1 : -1
 
@@ -1233,31 +1207,6 @@ enum SpaceSelfTest {
 
     // MARK: 合成事件
 
-    private static func post(_ code: CGKeyCode, _ down: Bool,
-                             source: CGEventSource?, withCtrlFlag: Bool,
-                             markerFlag: Bool, tap: CGEventTapLocation) {
-        guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
-        if withCtrlFlag { e.flags = .maskControl }
-        if markerFlag { e.setIntegerValueField(.eventSourceUserData, value: marker) }
-        e.post(tap: tap)
-    }
-
-    /// 合成 Ctrl+→。fullSequence=true 表示同时发 Ctrl 键的按下/抬起（当前实现的做法）。
-    private static func synthCtrlArrow(_ key: CGKeyCode, source: CGEventSource?,
-                                       fullSequence: Bool, withCtrlFlag: Bool = true,
-                                       markerFlag: Bool = false,
-                                       tap: CGEventTapLocation = .cghidEventTap) {
-        if fullSequence {
-            let seq: [(CGKeyCode, Bool)] = [(59, true), (key, true), (key, false), (59, false)]
-            for (code, down) in seq {
-                post(code, down, source: source, withCtrlFlag: withCtrlFlag, markerFlag: markerFlag, tap: tap)
-            }
-        } else {
-            post(key, true, source: source, withCtrlFlag: withCtrlFlag, markerFlag: markerFlag, tap: tap)
-            post(key, false, source: source, withCtrlFlag: withCtrlFlag, markerFlag: markerFlag, tap: tap)
-        }
-    }
-
     /// 让 System Events（系统自带、有系统级合成权限的进程）代为按键。
     /// 带硬超时，避免等待「自动化」授权弹窗把自检卡死。
     private static func pressViaSystemEvents(right: Bool, timeout: TimeInterval = 6) {
@@ -1283,7 +1232,7 @@ enum SpaceSelfTest {
     ///
     /// 起点先归位到最左空间，确保「往右」一定有目标空间，避免一上来就撞边界被误判成失败。
     private static func measure(_ sw: SpaceSwitcher, _ label: String,
-                                startEdge: SpaceSwitcher.Direction = .left,
+                                startEdge: SpaceDirection = .left,
                                 expected: Int = 1, wait: TimeInterval = 1.3,
                                 _ act: () -> Void) {
         guard let start = sw.edgeSpaceID(startEdge) else {
@@ -1330,7 +1279,7 @@ enum SpaceSelfTest {
     /// —— 也就是测量手段本身在干扰被测对象。连续行走避免了这个问题，同时还能顺带验证
     /// 「同一方向连续触发是否稳定」。
     private static func walkTest(_ sw: SpaceSwitcher, label: String,
-                                 steps: [(name: String, dir: SpaceSwitcher.Direction, style: SpaceSwipe.Style)]) {
+                                 steps: [(name: String, dir: SpaceDirection, style: SpaceSwipe.Style)]) {
         let ids = sw.spaceIDsOnPointerDisplay()
         guard ids.count >= 3 else { log("\(label): 空间数不足（\(ids.count)），跳过"); return }
 
@@ -1371,7 +1320,7 @@ enum SpaceSelfTest {
     /// 之所以不只看索引差：系统的「按最近使用自动重排空间」开着时（本机 mru-spaces=1），
     /// 空间顺序本身会变，索引差可能被重排污染，需要额外标注。
     private static func measureSwipe(_ sw: SpaceSwitcher, _ label: String,
-                                     startEdge: SpaceSwitcher.Direction = .left,
+                                     startEdge: SpaceDirection = .left,
                                      resetIndex: Int? = nil, settle: TimeInterval = 0.9,
                                      expected: Int = 1, wait: TimeInterval = 1.4,
                                      _ act: () -> Void) {
@@ -1527,7 +1476,7 @@ enum SpaceSelfTest {
 
         for (i, v) in SpaceSwipe.Variant.matrix.enumerated() {
             log("[\(i + 1)/\(SpaceSwipe.Variant.matrix.count)] \(v.name)   \(v.desc)")
-            for d in [SpaceSwitcher.Direction.right, .left] {
+            for d in [SpaceDirection.right, .left] {
                 // ⚠️ 每个手势之前都必须确认「不在边界」，且**不能**按假设的方向去判断 ——
                 // 上一轮矩阵就栽在这里：变体 B 生效了但方向是反的，把空间推到了最左；
                 // 随后的「左滑」按索引逻辑被当成「已到边界」直接跳过，
@@ -1577,7 +1526,7 @@ enum SpaceSelfTest {
     /// 手势方向的**纯事实**标签：只描述「progress 是正则负、方向位是 1 还是 0」，
     /// 不预设它对应屏幕上的哪个方向 —— 那个对应关系正是本次要测出来的东西，
     /// 写死「右滑/左滑」会让日志自己把自己骗了。
-    private static func sideLabel(_ d: SpaceSwitcher.Direction) -> String {
+    private static func sideLabel(_ d: SpaceDirection) -> String {
         (d == .right) ? "R(progress>0,方向位1)" : "L(progress<0,方向位0)"
     }
 
@@ -1622,14 +1571,7 @@ enum SpaceSelfTest {
 
     /// 验证「合成事件上的防回灌标记」是否真的能被事件 tap 在回调里读到。
     ///
-    /// 为什么必须实测：`EventTapEngine.post()` 给合成键事件写了 `kCGEventSourceUserData` 标记，
-    /// 并把它当作防回灌的**主防线**（注释里明确写了「`CGEvent.post` 是异步的，布尔标志挡不住」）；
-    /// 但同一份代码在 `SpaceSwipe` 那一段又写着「CGEvent 的 userData 标记在 `CGEventPost` 之后
-    /// **不保留**」。两处说法互相矛盾 —— 其中必有一处是错的。
-    ///
-    /// 这件事的后果不小：若标记真的会丢，那么用户一旦配置「键盘触发 → 键盘动作」这类规则，
-    /// 引擎合成出来的按键会**再次命中同一条规则** → 递归触发 → 卡死。
-    /// 当前用户的规则全是鼠标触发（合成的是手势事件、不进 tap 的订阅掩码），所以这个隐患没暴露。
+    /// 合成方向键同样会进入 tap。检查标记是否能通过事件流，避免键盘映射递归触发。
     ///
     /// 判据（带阳性对照，两种结果可区分，跑一次即可定性）：
     ///   A) 合成**不带标记**的 Ctrl+鼠标点击 → 期望切一格（证明实例在跑、链路是通的）
@@ -1698,14 +1640,8 @@ enum SpaceSelfTest {
         }
 
         // ---- C/D) 键盘路径的防回灌 ----
-        // 为什么要单独测键盘：鼠标路径合成的是 Dock 手势事件（不在 tap 的订阅掩码里，天然无回灌风险），
-        // 而**键盘路径合成的是真正的按键事件，会再次进入 tap** —— 这才是标记一旦失效就会递归卡死的那条路。
-        //
-        // 判据不依赖任何用户规则：本机没有配置键盘类规则，所以一个「不带标记」的 Ctrl+←
-        // 必定走进「无匹配规则」分支、在 engine.log 留下 `RECV sig=379`；
-        // 而「带标记」的同一个按键若被正确跳过，就**不会**新增 RECV 行。两种结果可直接区分。
-        // 安全性：合成的 Ctrl+← 不会切换空间（这个组合的合成按键已被实测排除，见 switchSpace 注释），
-        // 也会被引擎原样放行给系统 —— 与之前那轮 K1 金丝雀用例是同一件事。
+        // 使用旧版仅带 Control 的事件单独验证标记。完整的方向键标志会触发桌面切换，
+        // 还会生成不同的签名。若用户已绑定这个键，不能用未匹配日志判定。
         let engineLog = dir.appendingPathComponent("engine.log")
         func recvCount() -> Int {
             guard let text = try? String(contentsOf: engineLog, encoding: .utf8) else { return -1 }
@@ -1784,9 +1720,8 @@ enum SpaceSelfTest {
         log("起点 idx=\(idx)   空间序列=\(ids)")
         log("本次触发：\(useNext ? "Ctrl+鼠标右键 → 下一个桌面" : "Ctrl+鼠标左键 → 上一个桌面")   期望位移 \(expect)")
 
-        clickMouseWithCtrl(button: useNext ? 1 : 0)
-
         let t0 = Date()
+        clickMouseWithCtrl(button: useNext ? 1 : 0)
         var firstChange: Int?
         var now = cur
         while Date().timeIntervalSince(t0) < 2.5 {
@@ -1803,14 +1738,14 @@ enum SpaceSelfTest {
         log("结果: idx \(idx)→\(newIdx)  \(timing)  "
             + (d == expect ? "✅ 端到端链路正常：按一次 = 切一格"
                            : "❌ 不符合预期（位移 \(d)，期望 \(expect)）"))
-        log("请对照 engine.log 末尾确认走的是哪条路径（应出现「原生手势管线切换成功」）")
+        log("在 engine.log 查找「已投递系统快捷键」或手势日志，以实际位移判定结果。")
         log("=================== END ===================")
     }
 
     /// 端到端验证 —— **用磁盘上用户自己配的那条规则来触发**。
     ///
     /// 为什么不能直接用 `runE2E` 里写死的「Ctrl+鼠标右键」：
-    /// 那只是历史上碰巧用过的一个触发器。用户一旦把规则改成 Shift+鼠标（本次就是这样），
+    /// 那只是历史上碰巧用过的一个触发器。用户一旦把规则改成 Shift+鼠标，
     /// 写死的合成事件就**没有任何规则会响应**，自检却照样能"跑完"并输出一段像模像样的日志 ——
     /// 本质上是在测一个不存在的东西。真正的端到端必须以磁盘规则为准。
     ///
@@ -1839,8 +1774,7 @@ enum SpaceSelfTest {
                 + (r.action.isSpaceSwitch ? "   ← 切换桌面动作" : ""))
         }
 
-        // 只挑「启用中 + 鼠标触发 + 切换桌面动作」的规则：键盘触发测不了这条链路
-        // （鼠标触发才是 tap 真正订阅的事件类型）。
+        // 这里要验证鼠标输入，只选择启用的鼠标切换规则。
         var candidates: [(rule: HotkeyRule, mods: Modifiers, button: MouseButton, expected: Int)] = []
         for r in rules where r.enabled && r.action.isSpaceSwitch {
             guard case let .mouse(mods, button) = r.trigger else { continue }
@@ -1890,35 +1824,27 @@ enum SpaceSelfTest {
             return
         }
         log("B) 真实用例：合成「\(pick.rule.trigger.description)」→ 期望位移 \(pick.expected > 0 ? "+" : "")\(pick.expected)")
+        let started = ProcessInfo.processInfo.systemUptime
         synthMouseClick(flags: pick.mods.cgFlags(), button: pick.button)
         let b = pollSpaceChange(sw, from: cur, seconds: 2.5)
+        let elapsed = Int(1000 * (ProcessInfo.processInfo.systemUptime - started))
         let delta = b.changed ? indexDelta(sw, cur, b.last) : 0
         log("   结果：空间 \(cur) → \(b.last)  位移 \(delta > 0 ? "+" : "")\(delta)  "
-            + (b.changed ? "首个变化 +\(b.ms)ms" : "窗口内无变化"))
+            + (b.changed ? "空间 ID 变化 +\(elapsed)ms" : "窗口内无变化"))
         if delta == pick.expected {
             log("✅ 端到端链路正常：按一次用户真实配置 = 切一格，且方向正确")
         } else if delta == 0 {
-            log("❌ 完全没切：触发没被实例命中，或手势被系统丢弃（请查 engine.log）")
+            log("❌ 完全没切：检查规则命中、系统快捷键或兼容手势（请查 engine.log）")
         } else {
             log("❌ 位移 \(delta) ≠ 期望 \(pick.expected)：方向反了，或一次跳了多格")
         }
-        log("（请对照 engine.log 末尾确认走的是哪条路径，应出现「原生手势管线切换成功」）")
+        log("在 engine.log 查找「已投递系统快捷键」或手势日志，以实际位移判定结果。")
         log("=========== END ===========")
     }
 
-    // MARK: 快速连按压测（验证「防叠加」仲裁）
+    // MARK: 快速连按压测
 
-    /// 验证「快速连按」不会叠加成跳多格。
-    ///
-    /// 场景：合成 N 次 Ctrl+鼠标点击、间隔 120ms。一条切换链要跑约 0.8s（手势分次投递 + 轮询校验），
-    /// 因此后面 N-1 次必然落在「上一条链还在途」的窗口里 —— 正好把防叠加仲裁压到极限。
-    ///
-    /// 期望位移**正好** = ±N（每按一下切一格，既不多也不少）：
-    ///   - 位移 < N → 请求被吞掉（用户会感觉「按了没反应」）
-    ///   - 位移 > N → 手势在 Dock 侧叠加了（即「一次按键跳好几格」的原始 bug 复现）
-    ///
-    /// 交叉验证：engine.log 里应出现「本次请求排队（不叠加）」与「执行排队的切换请求」，
-    /// 这是仲裁确实介入的直接证据；若全程没有这两行，说明事件间隔其实没落进在途窗口，压测无效。
+    /// 同向两到三次点击，按最终位移验证。系统允许合并动画，中途可能看不到过渡空间 ID。
     static func runBurstCheck() {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NBKey")
@@ -1948,18 +1874,28 @@ enum SpaceSelfTest {
         let button: Int64 = goRight ? 1 : 0
         let expect = goRight ? n : -n
         log("起点 idx=\(idx)  空间序列=\(ids)")
-        log("将合成 \(n) 次 Ctrl+鼠标\(goRight ? "右" : "左")键，间隔 120ms"
-            + "（远小于单链 ~0.8s，必然落进在途窗口）")
-        log("期望：位移正好 \(expect)（每按一下切一格，不丢不多）")
-
+        log("将合成 \(n) 次 Ctrl+鼠标\(goRight ? "右" : "左")键，按下间隔约 120ms")
+        let started = ProcessInfo.processInfo.systemUptime
         for i in 0..<n {
-            clickMouseWithCtrl(button: button, withMarker: false)
-            if i < n - 1 { Thread.sleep(forTimeInterval: 0.12) }
+            let remaining = started + Double(i) * 0.12 - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+            clickMouseWithCtrl(button: button)
         }
 
-        let r = watchSpace(sw, from: cur, seconds: 6.0)
+        let target = ids[idx + expect]
+        var last = cur
+        var elapsed: Int?
+        while ProcessInfo.processInfo.systemUptime - started < 6 {
+            Thread.sleep(forTimeInterval: 0.01)
+            guard let current = sw.currentSpaceOnPointerDisplay() else { continue }
+            last = current
+            if current == target, elapsed == nil {
+                elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            }
+        }
+        if let elapsed { log("首次到达目标桌面 ID 用时 \(elapsed)ms（从首次按下计）") }
         let idsAfter = sw.spaceIDsOnPointerDisplay()
-        let newIdx = idsAfter.firstIndex(of: r.last) ?? -1
+        let newIdx = idsAfter.firstIndex(of: last) ?? -1
         let d = newIdx - idx
 
         let verdict: String
@@ -1974,7 +1910,7 @@ enum SpaceSelfTest {
         if idsAfter != ids {
             log("   注意：空间序列已变化（\(ids) → \(idsAfter)），索引差可能被系统自动重排污染")
         }
-        log("   交叉验证：engine.log 里应同时出现「排队（不叠加）」与「执行排队的切换请求」")
+        log("   请对照 engine.log 中系统快捷键的投递次数。仅兼容手势需要排队。")
         log("=========== END ===========")
     }
 
@@ -2003,9 +1939,13 @@ enum SpaceSelfTest {
         positiveControl(sw)
 
         log("")
-        log("--- [第 2 组] 合成 Ctrl+←/→ 金丝雀（预期 ❌；完整 6 变体已在 16:05 那轮全部 ❌）---")
-        measure(sw, "  K1) hidSystemState + Ctrl 序列") {
-            synthCtrlArrow(124, source: CGEventSource(stateID: .hidSystemState), fullSequence: true)
+        log("--- [第 2 组] 使用正式路径的方向键标志和防回灌标记 ---")
+        if SpaceDirection.right.usesSystemShortcut {
+            measure(sw, "  K1) 系统快捷键 Ctrl+→") {
+                if !SpaceDirection.right.post(marker: marker) { log("方向键事件创建失败") }
+            }
+        } else {
+            log("  跳过，系统未启用默认的 Ctrl+→")
         }
 
         log("")

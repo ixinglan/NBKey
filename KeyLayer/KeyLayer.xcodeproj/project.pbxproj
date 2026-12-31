@@ -19,6 +19,7 @@
 		1A0000000000000000000029 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0000000000000000000019 /* AppState.swift */; };
 		1A000000000000000000002A /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000001C /* AppIcon.icns */; };
 		1A000000000000000000002B /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000001D /* DesignSystem.swift */; };
+		1A000000000000000000002C /* SpaceShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A000000000000000000001E /* SpaceShortcut.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,6 +36,7 @@
 		1A000000000000000000001A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		1A000000000000000000001C /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Resources/AppIcon.icns; sourceTree = "<group>"; };
 		1A000000000000000000001D /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
+		1A000000000000000000001E /* SpaceShortcut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceShortcut.swift; sourceTree = "<group>"; };
 		1A000000000000000000001B /* NBKey.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NBKey.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -73,6 +75,7 @@
 				1A000000000000000000001A,
 				1A000000000000000000001C,
 				1A000000000000000000001D,
+				1A000000000000000000001E,
 			);
 			path = KeyLayer;
 			sourceTree = "<group>";
@@ -162,6 +165,7 @@
 				1A0000000000000000000028,
 				1A0000000000000000000029,
 				1A000000000000000000002B,
+				1A000000000000000000002C,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -213,7 +217,7 @@
 				CODE_SIGN_ENTITLEMENTS = KeyLayer/NBKey.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = KeyLayer/Info.plist;
@@ -221,7 +225,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nbkey.NBKey;
 				PRODUCT_NAME = NBKey;
 				SWIFT_VERSION = 5.0;
@@ -235,7 +239,7 @@
 				CODE_SIGN_ENTITLEMENTS = KeyLayer/NBKey.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = KeyLayer/Info.plist;
@@ -243,7 +247,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nbkey.NBKey;
 				PRODUCT_NAME = NBKey;
 				SWIFT_VERSION = 5.0;

@@ -273,8 +273,8 @@ struct SettingsView: View {
             if showHelp {
                 VStack(alignment: .leading, spacing: DS.Space.s) {
                     helpItem(
-                        title: "确认「在活动空间之间移动」仍是系统默认绑定",
-                        detail: "系统设置 › 键盘 › 键盘快捷键 › 调度中心。默认规则依赖这个绑定。"
+                        title: "确认当前屏幕还有相邻桌面",
+                        detail: "在调度中心查看桌面顺序。启用系统默认的 ⌃← / ⌃→ 可使用原生快捷键切换。"
                     )
                     helpItem(
                         title: "确认辅助功能权限已开启",
@@ -557,7 +557,7 @@ struct RuleEditorView: View {
                     Image(systemName: "info.circle.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(DS.Palette.accent)
-                    Text("⌃← / ⌃→ 会被识别为「切换桌面」，走系统原生的手势切换（带动画、支持台前调度），不会去模拟按键。")
+                    Text("⌃← / ⌃→ 优先使用系统快捷键切换桌面。若对应快捷键已停用或改绑，将使用 Dock 滑动手势。")
                         .font(DS.Text.micro)
                         .foregroundStyle(DS.Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
